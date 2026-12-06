@@ -34,10 +34,11 @@
     resume: true,
     stallTimeoutMs: 75000,
     maxRetry: 2,
+    docWaitSec: 30,           // 文档/PPT 任务点停留时长（秒）
     panel: true
   };
 
-  const VERSION = '1.3.1';
+  const VERSION = '1.3.6';
 
   let CFG = JSON.parse(JSON.stringify(DEFAULTS));
 
@@ -136,9 +137,26 @@
   function cardsDoc() {
     try { return document.getElementById('iframe').contentDocument; } catch (e) { return null; }
   }
+  function framesInCards() {
+    const d = cardsDoc(); if (!d) return [];
+    return Array.from(d.querySelectorAll('iframe.ans-attach-online')).map(f => {
+      const cls = String(f.className || '');
+      const type = /insertvideo/.test(cls) ? 'video' : (/insertdoc|pdf|ppt/i.test(cls) ? 'doc' : 'other');
+      return { f, type, cls };
+    });
+  }
+  function currentAtt() {
+    const list = framesInCards();
+    if (!list.length) return null;
+    const i = Math.min(S.attIdx || 0, list.length - 1);
+    return list[i];
+  }
   function videoWin() {
-    const d = cardsDoc(); if (!d) return null;
-    const f = d.querySelector('iframe.ans-insertvideo-online'); if (!f) return null;
+    const a = currentAtt();
+    const f = (a && a.type === 'video') ? a.f : (() => {
+      const d = cardsDoc(); return d && d.querySelector('iframe.ans-insertvideo-online');
+    })();
+    if (!f) return null;
     try {
       const w = f.contentWindow;
       if (!w || !w.document || !w.document.documentElement) return null;
@@ -757,11 +775,40 @@
     finishTest(td, filled);
   }
 
+  function moreAtts() {
+    return (S.attIdx || 0) + 1 < framesInCards().length;
+  }
+
+  function nudgeDoc(a) {
+    try { a.f.scrollIntoView({ block: 'end' }); } catch (e) { }
+    try {
+      const w = a.f.contentWindow;
+      const pv = w.document.getElementById('panView');
+      const idoc = pv && pv.contentDocument;
+      if (idoc) {
+        const sc = idoc.scrollingElement || idoc.documentElement || idoc.body;
+        if (sc) sc.scrollTop = Math.min(sc.scrollHeight, sc.scrollTop + sc.clientHeight * 0.9);
+        try { idoc.defaultView.scrollBy(0, idoc.defaultView.innerHeight * 0.9); } catch (e) { }
+      }
+      try { w.scrollBy(0, w.innerHeight * 0.9); } catch (e) { }
+    } catch (e) { }
+  }
+
   /* ---------------- 主循环 ---------------- */
   function tickInner() {
     if (!S.running || S.paused) return;
     const it = S.items[S.i];
-    if (!it) { finish('全部完成'); return; }
+    if (!it) {
+      const left = unfinished();
+      if (left.length && (S.pass || 0) < 1) {
+        S.pass = (S.pass || 0) + 1;
+        S.items = left; S.i = 0; S.phase = 'idle';
+        log('发现 ' + left.length + ' 个新的待完成任务点，继续');
+        return;
+      }
+      finish('全部完成');
+      return;
+    }
 
     // 跟随用户手动切换章节：只在“当前激活项发生变化”时才算，避免刚打开页面就误判
     if (S.phase === 'playing' || S.phase === 'test') {
@@ -792,6 +839,11 @@
       const act = document.querySelector('div.posCatalog_select.posCatalog_active');
       const curId = act ? act.id.replace(/^cur/, '') : '';
       S.phase = 'loading'; S.t0 = Date.now(); S.ct = 0; S.dur = 0; S.pending = null; S.retry = 0;
+      // 换章节才重置附件序号；同一章节内的多个任务点要连续处理
+      if (S.curChapter !== it.id) {
+        S.curChapter = it.id; S.attIdx = 0; S.docStart = 0; S.docScroll = 0;
+        S.leftBefore = catalogLeft(it.id);
+      }
 
       if (/测试题|测试|考试/.test(it.name)) {
         if (CFG.testMode === 'off') { S.skipped.push(it.no); log('跳过测试 ' + it.no); next(); return; }
@@ -800,20 +852,77 @@
         log('进入测试 ' + it.no);
         return;
       }
+
+      // 已经完成的任务点直接跳过，不进去等
+      if (catalogLeft(it.id) === 0) {
+        S.done.push(it.no);
+        log('已完成，跳过 ' + it.no);
+        save();
+        next();
+        return;
+      }
       if (curId !== it.id) {
         if (!goChapter(it.id)) { S.skipped.push(it.no); next(); return; }
       }
-      log('进入 ' + it.no + ' ' + it.name.slice(0, 14));
+      const n = framesInCards().length;
+      log('进入 ' + it.no + ' ' + it.name.slice(0, 12) + (n > 1 ? '（' + n + ' 个任务点）' : ''));
       return;
     }
 
     if (S.phase === 'loading') {
+      // 进来就发现已经完成：立刻走
+      if (catalogLeft(it.id) === 0) {
+        S.done.push(it.no);
+        log('已完成，跳过 ' + it.no);
+        save();
+        next();
+        return;
+      }
+      if (!framesInCards().length && Date.now() - S.t0 > 8000) {
+        S.skipped.push(it.no);
+        log('本章没有可处理的任务点 ' + it.no);
+        next();
+        return;
+      }
+      const a = currentAtt();
+      if (a && a.type === 'doc') {
+        S.phase = 'doc'; S.docStart = Date.now(); S.docScroll = 0;
+        try { a.f.scrollIntoView({ block: 'center' }); } catch (e) { }
+        log('文档任务点，开始浏览');
+        return;
+      }
       const w = videoWin();
       if (w && w.document.querySelector('video')) {
         if (attach(w)) { S.phase = 'playing'; S.lastCt = -1; S.lastT = Date.now(); }
         return;
       }
-      if (Date.now() - S.t0 > 25000) { S.skipped.push(it.no); log('无视频 ' + it.no); next(); }
+      if (Date.now() - S.t0 > 25000) {
+        if (moreAtts()) { S.attIdx++; S.phase = 'idle'; log('附件无内容，跳到下一个'); return; }
+        S.skipped.push(it.no); log('无视频 ' + it.no); next();
+      }
+      return;
+    }
+
+    if (S.phase === 'doc') {
+      const a = currentAtt();
+      if (!a || a.type !== 'doc') { S.phase = 'verify'; S.t1 = Date.now(); return; }
+      // 任务点已经记上就不用等满，立刻进入校验
+      const leftNow = catalogLeft(it.id);
+      if (S.leftBefore != null && leftNow < S.leftBefore) {
+        S.docStart = 0; S.docScroll = 0;
+        S.phase = 'verify'; S.t1 = Date.now();
+        log('文档任务点已完成');
+        return;
+      }
+      if (Date.now() - (S.docScroll || 0) > 3000) {
+        S.docScroll = Date.now();
+        nudgeDoc(a);
+      }
+      if (Date.now() - S.docStart > (CFG.docWaitSec || 30) * 1000) {
+        S.docStart = 0; S.docScroll = 0;
+        S.phase = 'verify'; S.t1 = Date.now();
+        log('文档浏览结束，校验任务点');
+      }
       return;
     }
 
@@ -865,10 +974,32 @@
     if (S.phase === 'verify') {
       const left = catalogLeft(it.id);
       const dt = Date.now() - S.t1;
-      if (left === 0 && dt > 5000) { S.done.push(it.no); log('✓ ' + it.no); save(); next(); return; }
+      if (S.leftBefore == null) S.leftBefore = left;
+
+      // 任务点一减少就立刻处理，不等固定时间
+      if (left < S.leftBefore) {
+        if (left === 0) { S.done.push(it.no); log('✓ ' + it.no); save(); next(); return; }
+        if (moreAtts()) {
+          S.attIdx = (S.attIdx || 0) + 1;
+          S.leftBefore = left;
+          S.phase = 'idle';
+          log('本章还有 ' + left + ' 个任务点，继续第 ' + (S.attIdx + 1) + ' 个附件');
+          return;
+        }
+      }
+
       if (dt > 20000) {
-        if (left === 0) { S.done.push(it.no); log('✓ ' + it.no); }
-        else { S.failed.push(it.no); log('未记上 ' + it.no); }
+        if (left === 0) { S.done.push(it.no); log('✓ ' + it.no); save(); next(); return; }
+        if (moreAtts()) {
+          S.attIdx = (S.attIdx || 0) + 1;
+          S.leftBefore = left;
+          S.phase = 'idle';
+          log('本章还有任务点，继续第 ' + (S.attIdx + 1) + ' 个');
+          return;
+        }
+        S.failed = S.failed || [];
+        S.failed.push(it.no);
+        log('未记上 ' + it.no);
         save();
         next();
       }
@@ -885,7 +1016,12 @@
 
   function finish(msg) {
     S.running = false;
-    log(msg);
+    S.finished = true;
+    const mins = Math.max(1, Math.round((Date.now() - S.startedAt) / 60000));
+    const failed = (S.failed || []).length;
+    const line = msg + '：完成 ' + S.done.length + ' ｜ 跳过 ' + S.skipped.length + ' ｜ 失败 ' + failed + ' ｜ 用时 ' + mins + ' 分钟';
+    log(line);
+    if (failed) log('未记上：' + (S.failed || []).join('、'));
     panel.render();
   }
 
@@ -996,6 +1132,17 @@
       const sub = this.el.querySelector('#cxh-submit');
       if (sub) sub.style.display = S.submitReady ? '' : 'none';
       const body = this.el.querySelector('#cxh-body');
+      if (S.finished) {
+        const mins = Math.max(1, Math.round((Date.now() - S.startedAt) / 60000));
+        body.innerHTML = `
+          <div style="color:#34d399;font-weight:600">✓ 全部完成</div>
+          <div>完成 ${S.done.length} ｜ 跳过 ${S.skipped.length} ｜ 失败 ${(S.failed || []).length}</div>
+          <div>用时 ${mins} 分钟</div>
+          <div style="margin-top:4px;max-height:90px;overflow:auto;opacity:.75;font-size:11px">
+            ${logBuf.slice(-4).map(x => '· ' + x.replace(/</g, '&lt;')).join('<br>')}
+          </div>`;
+        return;
+      }
       body.innerHTML = `
         <div>当前：<b>${it ? it.no : '—'}</b> ${it ? it.name.slice(0, 12) : ''}</div>
         <div>进度：${S.i}/${S.items.length} ｜ 完成 ${S.done.length} ｜ 跳过 ${S.skipped.length}</div>
