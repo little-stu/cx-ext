@@ -37,7 +37,7 @@
     panel: true
   };
 
-  const VERSION = '1.2.9';
+  const VERSION = '1.3.1';
 
   let CFG = JSON.parse(JSON.stringify(DEFAULTS));
 
@@ -167,7 +167,9 @@
       if (!h.allow && v.paused && !v.ended && v.readyState >= 2) {
         v.muted = CFG.mute;
         try { v.play(); } catch (e) { }
-      }
+        h.tries = (h.tries || 0) + 1;
+        if (h.tries === 8) log('自动播放被浏览器拦截，请点一下视频');
+      } else if (!v.paused) { h.tries = 0; }
       if (Math.abs(v.playbackRate - CFG.rate) > 0.01) { try { v.playbackRate = CFG.rate; } catch (e) { } }
     }, 500);
     v.muted = CFG.mute;
@@ -545,21 +547,61 @@
     finishTest(td, filled);
   }
 
+  // 遍历所有相关文档（主页面 / cards / work / frame_content），确认弹窗可能在任何一层
+  function allDocs() {
+    const list = [document];
+    try {
+      const cards = document.getElementById('iframe') && document.getElementById('iframe').contentDocument;
+      if (cards) {
+        list.push(cards);
+        const wf = Array.from(cards.querySelectorAll('iframe')).find(x => (x.src || '').includes('/work/'));
+        if (wf && wf.contentDocument) {
+          list.push(wf.contentDocument);
+          const fc = wf.contentDocument.getElementById('frame_content');
+          if (fc && fc.contentDocument) list.push(fc.contentDocument);
+        }
+      }
+    } catch (e) { }
+    return list;
+  }
+
+  // 点掉“确认提交？”弹窗
+  function clickConfirm() {
+    const words = /^(提交|确定|确认|是|继续提交)$/;
+    for (const d of allDocs()) {
+      const cands = Array.from(d.querySelectorAll('a,button,input[type="button"],span'));
+      for (const el of cands) {
+        const t = String(el.innerText || el.value || '').trim();
+        if (!words.test(t)) continue;
+        if (!el.offsetHeight) continue;
+        if (el.classList && el.classList.contains('btnSubmit')) continue;
+        if (el.closest && el.closest('.btnSubmit')) continue;
+        try { el.click(); return true; } catch (e) { }
+      }
+    }
+    return false;
+  }
+
   // 统一收尾：自动提交 or 等用户手动确认
   function finishTest(td, filled) {
     if (!filled) { log('没有填上任何题，未提交'); return; }
     const btn = td.querySelector('.btnSubmit');
     if (!btn) { log('找不到提交按钮'); return; }
+
     if (CFG.autoSubmit || CFG.testMode === 'auto') {
       btn.click();
-      log('已点提交，等待确认弹窗');
-      setTimeout(() => {
-        try {
-          const sure = Array.from(td.querySelectorAll('a,button,input[type="button"]'))
-            .find(e => /^(确定|确认|是|提交)$/.test((e.innerText || e.value || '').trim()) && e.offsetHeight > 0);
-          if (sure) { sure.click(); log('已确认提交'); }
-        } catch (e) { }
-      }, 900);
+      log('已点提交，处理确认弹窗');
+      let tries = 0;
+      const timer = setInterval(() => {
+        tries++;
+        if (clickConfirm()) {
+          clearInterval(timer);
+          log('已确认提交');
+        } else if (tries > 20) {
+          clearInterval(timer);
+          log('没找到确认按钮，请手动点一下');
+        }
+      }, 400);
     } else {
       S.submitReady = true;
       log('已填 ' + filled + ' 道，检查后点面板「提交」');
@@ -721,14 +763,12 @@
     const it = S.items[S.i];
     if (!it) { finish('全部完成'); return; }
 
-    // 跟随用户手动切换章节（连续 3 秒不一致才认定）
+    // 跟随用户手动切换章节：只在“当前激活项发生变化”时才算，避免刚打开页面就误判
     if (S.phase === 'playing' || S.phase === 'test') {
       const actEl = document.querySelector('div.posCatalog_select.posCatalog_active');
       const actId = actEl ? actEl.id.replace(/^cur/, '') : '';
-      if (actId && actId !== it.id) {
-        S.mis = (S.mis || 0) + 1;
-        if (S.mis >= 3) {
-          S.mis = 0;
+      if (actId) {
+        if (S.lastActiveId && S.lastActiveId !== actId) {
           const idx = S.items.findIndex(x => x.id === actId);
           if (idx >= 0) {
             S.i = idx; S.phase = 'idle'; S.pending = null; S.quiz = null;
@@ -741,9 +781,11 @@
               if (b) b.textContent = '继续';
             }
           }
+          S.lastActiveId = actId;
           return;
         }
-      } else { S.mis = 0; }
+        S.lastActiveId = actId;
+      }
     }
 
     if (S.phase === 'idle') {
@@ -919,8 +961,14 @@
         const btn = td.querySelector('.btnSubmit');
         if (!btn) { log('找不到提交按钮'); return; }
         btn.click();
-        log('已点提交，请在页面上确认');
+        log('已点提交，处理确认弹窗');
         S.submitReady = false;
+        let tries = 0;
+        const timer = setInterval(() => {
+          tries++;
+          if (clickConfirm()) { clearInterval(timer); log('已确认提交'); }
+          else if (tries > 20) { clearInterval(timer); log('没找到确认按钮，请手动点'); }
+        }, 400);
         panel.render();
       };
       box.querySelector('#cxh-toggle').onclick = () => {
@@ -971,6 +1019,8 @@
       log('断点续跑：从 ' + (todo[S.i] ? todo[S.i].no : S.i) + ' 继续');
     }
     S.running = true;
+    const act0 = document.querySelector('div.posCatalog_select.posCatalog_active');
+    S.lastActiveId = act0 ? act0.id.replace(/^cur/, '') : '';
     panel.init();
     setInterval(tick, 1000);
     setInterval(() => { try { panel.render(); } catch (e) { } }, 2000);
