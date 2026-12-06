@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "学习页助手（个人）",
+  "version": "1.2.9",
+  "description": "个人学习用：自动播放视频、自动作答弹题（可在设置页配置 API）",
+  "permissions": ["storage", "activeTab"],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mooc1.chaoxing.com/mycourse/studentstudy*",
+        "https://mooc1-1.chaoxing.com/mycourse/studentstudy*",
+        "https://mooc1-2.chaoxing.com/mycourse/studentstudy*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "host_permissions": [
+    "https://api.deepseek.com/*",
+    "https://mooc1.chaoxing.com/*",
+    "https://mooc1-1.chaoxing.com/*"
+  ],
+  "action": {
+    "default_title": "学习页助手"
+  }
+}
